@@ -1,0 +1,64 @@
+menu "MyMqtt 组件配置"
+
+    config MY_MQTT_MAX_TOPIC_LEN
+        int "topic 最大长度（字节）"
+        default 64
+        range 16 256
+        help
+            订阅 / 发布的 topic 与内部定长缓冲的上限。
+            超长 topic 会被截断（发布侧）或拒绝。调大会增加 Command 与 pending 表内存。
+
+    config MY_MQTT_MAX_PAYLOAD
+        int "单条消息 payload 最大长度（字节）"
+        default 256
+        range 32 2048
+        help
+            发布 payload、遗嘱消息与 QoS1/2 重发缓冲的上限。超过此长度的 Publish 会返回 false；
+            遗嘱消息超长会被截断。
+            注意：接收方向由 MqttCodec 的 payload vector 动态分配，不受本项约束——
+            为防 big_alloc，请让 broker 侧不要下发超大报文。
+
+    config MY_MQTT_MAX_PENDING
+        int "QoS1/2 待确认消息表容量"
+        default 8
+        range 1 32
+        help
+            每条目保存一条未确认的 PUBLISH（topic + payload 拷贝），供断线重连后重发：
+            QoS1 重发 PUBLISH(DUP=1)，QoS2 按阶段重发 PUBLISH 或 PUBREL。
+            表满时新消息发出但无重发保障。
+            每项内存约 (MAX_TOPIC_LEN + MAX_PAYLOAD + 8) 字节，按本项线性增加。
+
+    config MY_MQTT_MAX_QOS2_RX
+        int "QoS2 接收消息表容量（等 PUBREL）"
+        default 4
+        range 1 8
+        help
+            收到 QoS2 PUBLISH 后先把消息缓存在此表，等 PUBREL 到达才投递给应用层，
+            保证恰好一次投递（重发的 PUBLISH 不会让应用重复收到）。
+            表满时新的 QoS2 消息会降级为立即投递（至少一次），不会丢消息。
+            每项内存约 (MAX_TOPIC_LEN + MAX_PAYLOAD + 8) 字节；会话不保留时 connack 会清空此表。
+
+    config MY_MQTT_MAX_SUBSCRIPTIONS
+        int "订阅表容量"
+        default 8
+        range 1 32
+        help
+            记录的订阅数，断线重连后据此自动重新 SUBSCRIBE。
+            表满时新的订阅仍会发到 broker，但重连后不会被恢复。
+
+    config MY_MQTT_KEEPALIVE
+        int "默认保活周期（秒）"
+        default 60
+        range 10 1200
+        help
+            Config.keep_alive=0 时采用本值。保活定时器按 0.75 倍周期发 PINGREQ；
+            底层接收超时设为 2 倍周期。0.75 倍留出一轮重试余量。
+
+    config MY_MQTT_RECONNECT_MAX_S
+        int "断线重连最大退避（秒）"
+        default 60
+        range 1 600
+        help
+            退避序列 1→2→4→…→本值封顶；CONNACK 成功后归零。
+
+endmenu
