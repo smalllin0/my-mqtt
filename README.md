@@ -100,7 +100,7 @@ cfg.port          = 8883;
 cfg.tls_hostname  = "broker.example.com";   // 用于 SNI 与证书名校验
 ```
 
-`TlsClient` 是全局单例，**hostname 只能配置一次**（第一次 `Begin` 生效）。若应用里还有别的组件也用 `TlsClient` 连不同域名，需要先 `End()` 再重配。默认用 IDF 内置根证书包（`ca_pem` 留空）；自签 CA 需自行改 `TlsClientConfig`。
+`TlsClient` 是全局单例，但 **hostname 已下沉到每条连接**（`TlsClient::Attach` 的第三个参数 / `TlsClientStage::SetHostname`）：本组件把自己的 `cfg.host`（或 `cfg.tls_hostname`）交给 `stage_`，所以和别的组件连不同域名时互不干扰，**不需要** `End()` 重配。默认用 IDF 内置根证书包（`ca_pem` 留空）；自签 CA 需自行改 `TlsClientConfig`（或 `TlsClient::AddCa`）。
 
 ### 遗嘱消息（LWT）
 

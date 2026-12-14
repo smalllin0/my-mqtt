@@ -689,10 +689,18 @@ struct MqttClient::Impl {
 
         if (use_tls_) {
             TlsClientConfig tc;
-            tc.hostname = cfg.tls_hostname ? cfg.tls_hostname : cfg.host;
+            // 注意：这里不再把 hostname 交给 Begin。Begin 是全进程幂等的，
+            // 若别的组件先 Begin 过，本组件的值会被忽略；而 hostname 已经
+            // 下沉到每条连接（TlsClientStage），交给 stage 才不会被别人串掉。
             // ca_pem 留空 + use_crt_bundle 默认 true -> IDF 内置根证书包
             if (!TlsClient::GetInstance().Begin(tc)) {
                 ESP_LOGE(TAG, "TlsClient::Begin 失败：%s", TlsClient::GetInstance().LastError());
+                return false;
+            }
+            const char* sni = cfg.tls_hostname ? cfg.tls_hostname : cfg.host;
+            if (!stage_.SetHostname(sni)) {
+                ESP_LOGE(TAG, "TLS hostname 非法（超长，上限 %u）：%s",
+                         static_cast<unsigned>(kTlsHostMax - 1), sni);
                 return false;
             }
             stage_.SetHandshakeTimeout(cfg.handshake_timeout ? cfg.handshake_timeout : 15);

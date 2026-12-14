@@ -37,7 +37,8 @@ namespace my {
 /// 【约束】
 ///   - 全程 nothrow 分配，topic / payload / pending 都是定长缓冲，上限见 Kconfig；
 ///   - payload 超过 CONFIG_MY_MQTT_MAX_PAYLOAD 的报文会被拒绝（返回 false）；
-///   - 建链前必须确保 WiFi 已连；TLS 需要 TlsClient 全局只配一次 hostname（见 README）。
+///   - 建链前必须确保 WiFi 已连；TLS 的 hostname 按连接设置（Cfg.tls_hostname，
+///     缺省用 cfg.host），下沉到 TlsClientStage，与全局 TlsClient 默认名互不干扰（见 README）。
 class MqttClient {
 public:
     /// @brief 连接状态（GetState 原子读；事件回调里给的是同一份状态）
