@@ -13,10 +13,19 @@ menu "MyMqtt 组件配置"
         default 256
         range 32 2048
         help
-            发布 payload、遗嘱消息与 QoS1/2 重发缓冲的上限。超过此长度的 Publish 会返回 false；
-            遗嘱消息超长会被截断。
+            遗嘱消息、接收侧 QoS2 缓存与 QoS1/2 重发缓冲（pending 表）的上限。
+            遗嘱消息超长会被截断；QoS1/2 发布超过本上限时仍会发出，但无重发保障。
             注意：接收方向由 MqttCodec 的 payload vector 动态分配，不受本项约束——
             为防 big_alloc，请让 broker 侧不要下发超大报文。
+
+    config MY_MQTT_MAX_PUBLISH_LEN
+        int "单条发布 payload 最大长度（字节，动态分配）"
+        default 8192
+        range 256 65536
+        help
+            Publish() 允许的最大 payload。发布命令按实际长度 malloc，不占静态内存，
+            因此可以远大于 MY_MQTT_MAX_PAYLOAD（后者只管遗嘱/QoS 重发缓冲）。
+            MCP 工具列表之类的 JSON 报文常有数 KB，默认 8192 足够；超限的 Publish 返回 false。
 
     config MY_MQTT_MAX_PENDING
         int "QoS1/2 待确认消息表容量"

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -24,6 +25,9 @@
 #ifndef CONFIG_MY_MQTT_MAX_PAYLOAD
 #define CONFIG_MY_MQTT_MAX_PAYLOAD 256
 #endif
+#ifndef CONFIG_MY_MQTT_MAX_PUBLISH_LEN
+#define CONFIG_MY_MQTT_MAX_PUBLISH_LEN 8192
+#endif
 #ifndef CONFIG_MY_MQTT_MAX_PENDING
 #define CONFIG_MY_MQTT_MAX_PENDING 8
 #endif
@@ -41,76 +45,83 @@
 #endif
 
 namespace my {
-namespace {
+    namespace {
 
-constexpr const char* TAG = "MqttClient";
+        constexpr const char* TAG = "MqttClient";
 
-constexpr size_t kMaxTopic = CONFIG_MY_MQTT_MAX_TOPIC_LEN;
-constexpr size_t kMaxPayload = CONFIG_MY_MQTT_MAX_PAYLOAD;
-constexpr size_t kMaxPending = CONFIG_MY_MQTT_MAX_PENDING;
-constexpr size_t kMaxQos2Rx = CONFIG_MY_MQTT_MAX_QOS2_RX;
-constexpr size_t kMaxSubs = CONFIG_MY_MQTT_MAX_SUBSCRIPTIONS;
-constexpr uint8_t kBackoffMaxS = CONFIG_MY_MQTT_RECONNECT_MAX_S;
+        constexpr size_t kMaxTopic = CONFIG_MY_MQTT_MAX_TOPIC_LEN;
+        constexpr size_t kMaxPayload = CONFIG_MY_MQTT_MAX_PAYLOAD;
+        /// 发布命令的 payload 上限：按实际长度堆分配，不占 Impl 的静态内存
+        constexpr size_t kMaxPublishLen = CONFIG_MY_MQTT_MAX_PUBLISH_LEN;
+        constexpr size_t kMaxPending = CONFIG_MY_MQTT_MAX_PENDING;
+        constexpr size_t kMaxQos2Rx = CONFIG_MY_MQTT_MAX_QOS2_RX;
+        constexpr size_t kMaxSubs = CONFIG_MY_MQTT_MAX_SUBSCRIPTIONS;
+        constexpr uint8_t kBackoffMaxS = CONFIG_MY_MQTT_RECONNECT_MAX_S;
 
-/// @brief 定长拷贝（保证结尾 0），返回有效长度
-size_t CopyStr(char* dst, size_t cap, const char* src) {
-    if (!src || cap == 0) { if (cap) dst[0] = 0; return 0; }
-    size_t n = std::strlen(src);
-    if (n >= cap) n = cap - 1;
-    std::memcpy(dst, src, n);
-    dst[n] = 0;
-    return n;
-}
+        /// @brief 定长拷贝（保证结尾 0），返回有效长度
+        size_t CopyStr(char* dst, size_t cap, const char* src) {
+            if (!src || cap == 0) { if (cap) dst[0] = 0; return 0; }
+            size_t n = std::strlen(src);
+            if (n >= cap) n = cap - 1;
+            std::memcpy(dst, src, n);
+            dst[n] = 0;
+            return n;
+        }
 
-enum class CmdKind : uint8_t { kPublish, kSubscribe, kUnsubscribe };
+        /// @brief 命令
+        enum class CmdKind : uint8_t { 
+            kPublish,       // 发布
+            kSubscribe,     // 订阅
+            kUnsubscribe    // 取消订阅
+        };
 
-/// @brief QoS2 发布握手阶段（QoS0/1 固定 kNone）
-enum class Qos2TxStage : uint8_t {
-    kNone,         ///< QoS0/1：不参与 QoS2 握手
-    kWaitPubrec,   ///< QoS2：PUBLISH 已发，等 PUBREC
-    kWaitPubcomp,  ///< QoS2：PUBREL 已发，等 PUBCOMP
-};
+        /// @brief QoS2 发布握手阶段（QoS0/1 固定 kNone）
+        enum class Qos2TxStage : uint8_t {
+            kNone,          // QoS0/1：不参与 QoS2 握手
+            kWaitPubrec,    // QoS2：PUBLISH 已发，等 PUBREC
+            kWaitPubcomp,   // QoS2：PUBREL 已发，等 PUBCOMP
+        };
 
-/// @brief 待确认发布（保存重连后重建 PUBLISH / PUBREL 所需的原始字段）
-struct PendingPub {
-    bool        used{false};
-    uint16_t    pid{0};
-    uint8_t     qos{0};
-    Qos2TxStage stage{Qos2TxStage::kNone};  ///< 仅 QoS2 有意义
-    bool        retain{false};
-    char        topic[kMaxTopic]{};
-    uint16_t    body_len{0};
-    uint8_t     body[kMaxPayload]{};
-};
+        /// @brief 待确认发布（保存重连后重建 PUBLISH / PUBREL 所需的原始字段）
+        struct PendingPub {
+            bool        used{false};                // 是否已使用
+            bool        retain{false};              // 是否保留
+            uint8_t     qos{0};                     // QoS0/1/2
+            Qos2TxStage stage{Qos2TxStage::kNone};  // 仅 QoS2 有意义
+            uint16_t    pid{0};                     // PUBLISH/PUBREL 的 packet id
+            uint16_t    body_len{0};                // PUBLISH 的 payload 长度
+            char        topic[kMaxTopic]{};         // PUBLISH 的 topic
+            uint8_t     body[kMaxPayload]{};        // PUBLISH 的 payload
+        };
 
-/// @brief QoS2 已收到 PUBLISH 但还没收到 PUBREL 的消息
-/// @note 收到 PUBREL 才把消息投递给应用，避免重发 PUBLISH 导致重复可见（恰好一次）。
-struct Qos2Rx {
-    bool     used{false};
-    uint16_t pid{0};
-    char     topic[kMaxTopic]{};
-    uint16_t body_len{0};
-    uint8_t  body[kMaxPayload]{};
-};
+        /// @brief QoS2 已收到 PUBLISH 但还没收到 PUBREL 的消息
+        /// @note 收到 PUBREL 才把消息投递给应用，避免重发 PUBLISH 导致重复可见（恰好一次）。
+        struct Qos2Rx {
+            bool     used{false};           // 是否已使用
+            uint16_t pid{0};                // PUBLISH 的 packet id
+            char     topic[kMaxTopic]{};    // PUBLISH 的 topic
+            uint16_t body_len{0};           // PUBLISH 的 payload 长度
+            uint8_t  body[kMaxPayload]{};   // PUBLISH 的 payload
+        };
 
-struct Subscription {
-    bool    used{false};
-    char    topic[kMaxTopic]{};
-    uint8_t qos{0};
-};
+        struct Subscription {
+            bool    used{false};
+            char    topic[kMaxTopic]{};
+            uint8_t qos{0};
+        };
 
-}  // namespace
+    }  // namespace
 
 // ============================================================
 // Impl：全部协议状态只由 MyBackground 单线程改写
 // ============================================================
 struct MqttClient::Impl {
-    /// @brief 应用线程投递到后台的命令（含 payload 拷贝，较大，单独堆分配）
+    /// @brief 应用线程投递到后台的命令（payload 按实际长度单独堆分配）
     struct Command {
         Impl*    self{nullptr};
         CmdKind  kind{CmdKind::kPublish};
         char     topic[kMaxTopic]{};
-        uint8_t  body[kMaxPayload]{};
+        uint8_t* body{nullptr};   // malloc(len) 的拷贝；空 payload 为 nullptr
         size_t   len{0};
         uint8_t  qos{0};
         bool     retain{false};
@@ -142,19 +153,19 @@ struct MqttClient::Impl {
     std::atomic<bool>              stopping_{false};
 
     // --- 后台独占状态 ---
-    TlsClientStage           stage_;   // 声明在 client_ 前：析构时 client_ 先销毁，stage 后销毁
-    AsyncClient              client_;
-    net::ITransport*         transport_{nullptr};
-    MqttCodec                codec_;   // 解码器（逐片 Feed，跨调用保状态）
-    MqttCodec                tx_codec_;
-    std::vector<uint8_t>     tx_;      // 复用组包缓冲
-    uint8_t                  backoff_s_{1};
-    TimerHandle_t            keepalive_timer_{nullptr};
-    TimerHandle_t            reconnect_timer_{nullptr};
-    PendingPub               pending_[kMaxPending];
-    Qos2Rx                   qos2_rx_[kMaxQos2Rx];  ///< QoS2 接收去重 / 延迟投递缓存
-    Subscription             subs_[kMaxSubs];
-    uint16_t                 next_pid_{1};
+    TlsClientStage           stage_;                    // 声明在 client_ 前：析构时 client_ 先销毁，stage 后销毁
+    AsyncClient              client_;                   // 
+    net::ITransport*         transport_{nullptr};       // 
+    MqttCodec                codec_;                    // 解码器（逐片 Feed，跨调用保状态）
+    MqttCodec                tx_codec_;                 // 
+    std::vector<uint8_t>     tx_;                       // 复用组包缓冲
+    uint8_t                  backoff_s_{1};             // 
+    TimerHandle_t            keepalive_timer_{nullptr}; // 
+    TimerHandle_t            reconnect_timer_{nullptr}; // 
+    PendingPub               pending_[kMaxPending];     // 
+    Qos2Rx                   qos2_rx_[kMaxQos2Rx];      // QoS2 接收去重 / 延迟投递缓存
+    Subscription             subs_[kMaxSubs];           //  
+    uint16_t                 next_pid_{1};              // 下一个 publish pid
 
     // ---- 应用线程 -> 后台 ----
     bool Post(CmdKind kind, const char* topic, const void* body,
@@ -173,10 +184,22 @@ struct MqttClient::Impl {
         c->qos = qos;
         c->retain = retain;
         if (len && body) {
-            if (len > kMaxPayload) { delete c; return false; }
+            if (len > kMaxPublishLen) {
+                ESP_LOGW(TAG, "payload %u 超过上限 %u，丢弃", static_cast<unsigned>(len),
+                         static_cast<unsigned>(kMaxPublishLen));
+                delete c;
+                return false;
+            }
+            c->body = static_cast<uint8_t*>(std::malloc(len));
+            if (!c->body) {
+                ESP_LOGW(TAG, "payload 分配失败 len=%u", static_cast<unsigned>(len));
+                delete c;
+                return false;
+            }
             std::memcpy(c->body, body, len);
         }
         if (!MyBackground::GetInstance().Schedule("MqttCmd", &Impl::CmdTask, &Impl::CmdFree, c)) {
+            std::free(c->body);
             delete c;
             return false;
         }
@@ -201,7 +224,13 @@ struct MqttClient::Impl {
         }
         return false;   // 一次性
     }
-    static void CmdFree(void* arg) { delete static_cast<Command*>(arg); }
+    static void CmdFree(void* arg) {
+        auto* c = static_cast<Command*>(arg);
+        if (c != nullptr) {
+            std::free(c->body);
+            delete c;
+        }
+    }
 
     void ExecCommand(const Command& c) {
         if (state_.load(std::memory_order_acquire) != MqttClient::State::kConnected || !transport_) {
@@ -223,6 +252,8 @@ struct MqttClient::Impl {
             const uint16_t pid = AllocPid();
             if (!pid) { ReportError("packet id 耗尽"); return; }
             if (!SendSubscribe(pid, c.topic, c.qos)) { ReportError("SUBSCRIBE 发送失败"); return; }
+            ESP_LOGI(TAG, "SUBSCRIBE 已发 pid=%u topic=%s qos=%u", (unsigned)pid, c.topic,
+                     (unsigned)c.qos);
             for (size_t i = 0; i < kMaxSubs; ++i) {
                 if (!subs_[i].used) {
                     subs_[i].used = true;
@@ -509,7 +540,25 @@ struct MqttClient::Impl {
           case MQTT_SUBACK:
           case MQTT_UNSUBACK: {
             auto* h = std::get_if<Sub_UnSubHeader>(&codec_.VHeader().header);
-            if (h && events_.on_suback) events_.on_suback(events_.ctx, h->packet_id);
+            if (h) {
+                if (codec_.PacketKind() == MQTT_SUBACK) {
+                    // SUBACK payload 是每个 topic filter 的授权 QoS（0x80 = 被 broker 拒绝）
+                    const auto& body = codec_.Body();
+                    for (size_t i = 0; i < body.size(); ++i) {
+                        if (body[i] == 0x80) {
+                            ESP_LOGW(TAG, "SUBACK pid=%u filter[%u] 被拒绝 (0x80)",
+                                     (unsigned)h->packet_id, (unsigned)i);
+                        } else {
+                            ESP_LOGI(TAG, "SUBACK pid=%u filter[%u] granted qos=%u",
+                                     (unsigned)h->packet_id, (unsigned)i, (unsigned)body[i]);
+                        }
+                    }
+                    if (body.empty()) {
+                        ESP_LOGI(TAG, "SUBACK pid=%u (无返回码)", (unsigned)h->packet_id);
+                    }
+                }
+                if (events_.on_suback) events_.on_suback(events_.ctx, h->packet_id);
+            }
             break;
           }
           case MQTT_PINGRESP:
@@ -604,6 +653,13 @@ struct MqttClient::Impl {
     }
 
     void RecordPending(const Command& c, uint16_t pid) {
+        if (c.len > kMaxPayload) {
+            // 已发出，但 pending 表只能存 kMaxPayload 字节：不记录，避免重连后重发截断报文
+            ESP_LOGW(TAG, "payload %u > 重发缓冲 %u，QoS%u 消息无重发保障",
+                     static_cast<unsigned>(c.len), static_cast<unsigned>(kMaxPayload),
+                     static_cast<unsigned>(c.qos));
+            return;
+        }
         for (size_t i = 0; i < kMaxPending; ++i) {
             if (!pending_[i].used) {
                 pending_[i].used = true;
@@ -612,7 +668,7 @@ struct MqttClient::Impl {
                 pending_[i].stage = (c.qos == 2) ? Qos2TxStage::kWaitPubrec : Qos2TxStage::kNone;
                 pending_[i].retain = c.retain;
                 CopyStr(pending_[i].topic, kMaxTopic, c.topic);
-                pending_[i].body_len = static_cast<uint16_t>(c.len > kMaxPayload ? kMaxPayload : c.len);
+                pending_[i].body_len = static_cast<uint16_t>(c.len);
                 if (c.len) std::memcpy(pending_[i].body, c.body, pending_[i].body_len);
                 return;
             }
