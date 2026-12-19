@@ -116,15 +116,19 @@ namespace my {
 // Impl：全部协议状态只由 MyBackground 单线程改写
 // ============================================================
 struct MqttClient::Impl {
-    /// @brief 应用线程投递到后台的命令（payload 按实际长度单独堆分配）
+    /// @brief 应用线程投递到后台的命令
+    /// @note payload 两种归属：owned（Publish，组件 malloc 并释放）/ borrowed（PublishRef，借上层指针，
+    ///       组件不释放，只在 CmdFree 里回调 on_done 通知上层回收）。二者互斥，buf 字段共用。
     struct Command {
         Impl*    self{nullptr};
         CmdKind  kind{CmdKind::kPublish};
         char     topic[kMaxTopic]{};
-        uint8_t* body{nullptr};   // malloc(len) 的拷贝；空 payload 为 nullptr
+        const uint8_t* body{nullptr};  // owned: malloc 的拷贝；borrowed: 上层 buffer；空 payload 为 nullptr
         size_t   len{0};
         uint8_t  qos{0};
         bool     retain{false};
+        bool     borrowed{false};           // true = 借用上层 buffer，不 malloc / 不 free
+        MqttClient::PublishDone on_done;    // 借用模式的回收通知（CmdFree 里触发一次）
     };
 
     // --- 配置快照（Begin 时拷贝，字符串 owns 在定长数组里）---
@@ -151,6 +155,7 @@ struct MqttClient::Impl {
     // --- 状态（原子部分供应用线程读）---
     std::atomic<MqttClient::State> state_{MqttClient::State::kIdle};
     std::atomic<bool>              stopping_{false};
+    bool                           connect_done_fired_{false};  // bg 独占，只由 FireConnectDone 改
 
     // --- 后台独占状态 ---
     TlsClientStage           stage_;                    // 声明在 client_ 前：析构时 client_ 先销毁，stage 后销毁
@@ -168,8 +173,9 @@ struct MqttClient::Impl {
     uint16_t                 next_pid_{1};              // 下一个 publish pid
 
     // ---- 应用线程 -> 后台 ----
-    bool Post(CmdKind kind, const char* topic, const void* body,
-              size_t len, uint8_t qos, bool retain) {
+    /// @param on_done 非空 = 借用模式（不拷贝 body、不受 kMaxPublishLen 限制），组件消费完后回调用来回收。
+    /// @note 返回 false 时组件未接管：借用模式下 on_done 不会被调用，buffer 归调用方处理。
+    bool Post(CmdKind kind, const char* topic, const void* body, size_t len, uint8_t qos, bool retain, MqttClient::PublishDone on_done = nullptr) {
         if (stopping_.load(std::memory_order_acquire)) return false;
         // 用 nothrow 自建 Command，走便捷 Schedule（避免 BgTask::emplace 的 throwing new）
         Command* c = new (std::nothrow) Command();
@@ -183,23 +189,31 @@ struct MqttClient::Impl {
         c->len = len;
         c->qos = qos;
         c->retain = retain;
-        if (len && body) {
+        c->borrowed = static_cast<bool>(on_done);
+        c->on_done = std::move(on_done);
+        if (c->borrowed) {
+            // 借用模式：只存上层指针，不拷贝、不检查 kMaxPublishLen
+            c->body = static_cast<const uint8_t*>(body);
+        } else if (len && body) {
+            // 拥有模式：按实际长度拷贝，受上限约束
             if (len > kMaxPublishLen) {
                 ESP_LOGW(TAG, "payload %u 超过上限 %u，丢弃", static_cast<unsigned>(len),
                          static_cast<unsigned>(kMaxPublishLen));
                 delete c;
                 return false;
             }
-            c->body = static_cast<uint8_t*>(std::malloc(len));
+            c->body = static_cast<const uint8_t*>(std::malloc(len));
             if (!c->body) {
                 ESP_LOGW(TAG, "payload 分配失败 len=%u", static_cast<unsigned>(len));
                 delete c;
                 return false;
             }
-            std::memcpy(c->body, body, len);
+            std::memcpy(const_cast<uint8_t*>(c->body), body, len);
         }
         if (!MyBackground::GetInstance().Schedule("MqttCmd", &Impl::CmdTask, &Impl::CmdFree, c)) {
-            std::free(c->body);
+            // 入队失败：owned 释放自己的拷贝；borrowed 不碰上层 buffer，也不回调 on_done
+            // （契约：返回 false = 组件未接管，由调用方自行回收）
+            if (!c->borrowed) std::free(const_cast<uint8_t*>(c->body));
             delete c;
             return false;
         }
@@ -208,12 +222,26 @@ struct MqttClient::Impl {
 
     void SetState(MqttClient::State s) {
         state_.store(s, std::memory_order_release);
-        if (events_.on_state) events_.on_state(events_.ctx, s);
+        if (events_.on_state) events_.on_state(s);
     }
 
     void ReportError(const char* msg) {
         ESP_LOGW(TAG, "%s", msg);
-        if (events_.on_error) events_.on_error(events_.ctx, msg);
+        if (events_.on_error) events_.on_error(msg);
+    }
+
+    /// @brief 一次性连接完成回调：一次 Begin 只报首次连接尝试的最终结果。
+    /// @note 在 bg 线程调用（CONNACK / OnFail 都在此线程）；重连结果仍走 on_state/on_connack。
+    void FireConnectDone(bool connected, const char* reason, uint8_t connack_code = 0) {
+        if (connect_done_fired_) return;
+        connect_done_fired_ = true;
+        if (events_.on_connect_done) {
+            MqttClient::ConnectResult result;
+            result.connected = connected;
+            result.reason = reason;
+            result.connack_code = connack_code;
+            events_.on_connect_done(result);
+        }
     }
 
     // ---- 后台任务：命令 ----
@@ -227,7 +255,14 @@ struct MqttClient::Impl {
     static void CmdFree(void* arg) {
         auto* c = static_cast<Command*>(arg);
         if (c != nullptr) {
-            std::free(c->body);
+            if (c->borrowed) {
+                // 借用模式：组件已不再引用上层 buffer（SendPublish 内部已编进 tx_），
+                // 此刻回调通知上层回收。CmdFree 由 TaskWrapper 析构保证在所有路径触发：
+                // 正常执行完 / 离线丢弃 / stopping 跳过 / Stop 与析构时队列 Clear。
+                if (c->on_done) c->on_done(c->body);
+            } else {
+                std::free(const_cast<uint8_t*>(c->body));
+            }
             delete c;
         }
     }
@@ -338,6 +373,9 @@ struct MqttClient::Impl {
         if (stopping_.load(std::memory_order_acquire)) return;
         ESP_LOGW(TAG, "建链失败 err=%d", (int)err);
         if (use_tls_) ESP_LOGW(TAG, "  TLS 原因：%s", TlsClient::GetInstance().LastError());
+        // 首次建链（TCP/TLS）失败也是一次确定的连接结果，通知上层。
+        // 之后组件仍按退避自动重连；重连成功仍会走 CONNACK，但 one-shot 闸门已关。
+        FireConnectDone(false, "connect failed");
         ScheduleReconnect();
     }
 
@@ -395,7 +433,9 @@ struct MqttClient::Impl {
         xTimerReset(reconnect_timer_, 0);
     }
 
-    void ScheduleReconnect() {
+    /// @brief 指数回退重新连接
+    void ScheduleReconnect() 
+    {
         SetState(MqttClient::State::kOffline);
         // 退避：1,2,4,... 封顶（成功 CONNACK 后归 1）
         if (backoff_s_ < kBackoffMaxS) backoff_s_ = static_cast<uint8_t>(backoff_s_ * 2);
@@ -411,11 +451,12 @@ struct MqttClient::Impl {
             if (!h || h->return_code != 0) {
                 const uint8_t rc = h ? h->return_code : 0xff;
                 ESP_LOGW(TAG, "CONNACK 拒绝 rc=%u", (unsigned)rc);
-                if (events_.on_connack) events_.on_connack(events_.ctx, false, rc);
+                if (events_.on_connack) events_.on_connack(false, rc);
+                FireConnectDone(false, "CONNACK refused", rc);
                 if (transport_) transport_->Close();
                 return;
             }
-            if (events_.on_connack) events_.on_connack(events_.ctx, true, 0);
+            if (events_.on_connack) events_.on_connack(true, 0);
             // session present=0：broker 没保留会话，清掉 QoS2 接收缓存，防止 pid 冲突与槽位泄漏
             const bool session_present = (h->flags_ & 0x01) != 0;
             if (!session_present) {
@@ -425,6 +466,7 @@ struct MqttClient::Impl {
             SetState(MqttClient::State::kConnected);
             ArmKeepalive();
             RestoreAfterReconnect();     // 恢复订阅 + 按阶段重发未确认 QoS1/2
+            FireConnectDone(true, nullptr, 0);
             break;
           }
           case MQTT_PUBLISH: {
@@ -473,13 +515,13 @@ struct MqttClient::Impl {
                 } else {
                     // 表满：降级为立即投递（至少一次），不丢消息；可调大 Kconfig 容量
                     ESP_LOGW(TAG, "QoS2 接收表满 pid=%u，降级为立即投递", (unsigned)pid);
-                    if (events_.on_message) events_.on_message(events_.ctx, topic, body, body_len);
+                    if (events_.on_message) events_.on_message(topic, body, body_len);
                 }
                 break;
             }
 
             // QoS0 / QoS1：立即投递
-            if (events_.on_message) events_.on_message(events_.ctx, topic, body, body_len);
+            if (events_.on_message) events_.on_message(topic, body, body_len);
             if (qos == 1 && pid && transport_) {
                 tx_codec_.MakePuback(pid);
                 if (tx_codec_.Encode(tx_)) { SendRaw(tx_.data(), tx_.size()); tx_.clear(); }
@@ -490,7 +532,7 @@ struct MqttClient::Impl {
             auto* h = std::get_if<Sub_UnSubHeader>(&codec_.VHeader().header);
             if (h) {
                 ClearPending(h->packet_id);
-                if (events_.on_puback) events_.on_puback(events_.ctx, h->packet_id);
+                if (events_.on_puback) events_.on_puback(h->packet_id);
             }
             break;
           }
@@ -518,7 +560,7 @@ struct MqttClient::Impl {
                 if (qos2_rx_[i].used && qos2_rx_[i].pid == pid) {
                     auto& s = qos2_rx_[i];
                     if (events_.on_message) {
-                        events_.on_message(events_.ctx, s.topic, s.body, s.body_len);
+                        events_.on_message(s.topic, s.body, s.body_len);
                     }
                     s.used = false;   // 回调在单线程内同步完成，此刻释放安全
                     break;
@@ -533,7 +575,7 @@ struct MqttClient::Impl {
             if (h) {
                 ClearPending(h->packet_id);
                 // 与 QoS1 的 PUBACK 共用一个"发布完成"回调
-                if (events_.on_puback) events_.on_puback(events_.ctx, h->packet_id);
+                if (events_.on_puback) events_.on_puback(h->packet_id);
             }
             break;
           }
@@ -557,7 +599,7 @@ struct MqttClient::Impl {
                         ESP_LOGI(TAG, "SUBACK pid=%u (无返回码)", (unsigned)h->packet_id);
                     }
                 }
-                if (events_.on_suback) events_.on_suback(events_.ctx, h->packet_id);
+                if (events_.on_suback) events_.on_suback(h->packet_id);
             }
             break;
           }
@@ -685,8 +727,9 @@ struct MqttClient::Impl {
         }
     }
 
-    // ---- 建链 / 停止 ----
-    bool DoConnect() {
+    /// @brief 建立连接
+    bool DoConnect() 
+    {
         // stage 复用：等上一轮彻底归还（IsBusy=false）再连，避免串台
         if (use_tls_ && stage_.IsBusy()) {
             ESP_LOGW(TAG, "TLS stage 仍忙，推迟本次连接");
@@ -702,7 +745,9 @@ struct MqttClient::Impl {
         return true;
     }
 
-    bool BuildConfig(const MqttClient::Config& cfg) {
+    /// @brief 构建配置
+    bool BuildConfig(const MqttClient::Config& cfg) 
+    {
         if (!cfg.host) { ESP_LOGE(TAG, "host 为空"); return false; }
         CopyStr(host_, sizeof(host_), cfg.host);
         port_ = cfg.port ? cfg.port : 1883;
@@ -734,7 +779,11 @@ struct MqttClient::Impl {
         return true;
     }
 
-    bool Start(const MqttClient::Config& cfg, const MqttClient::Events& ev) {
+    /// @brief 启动异步Mqtt客户端
+    /// @param cfg 客户端配置
+    /// @param ev 客户端组件回调
+    bool Start(const MqttClient::Config& cfg, const MqttClient::Events& ev) 
+    {
         if (!BuildConfig(cfg)) return false;
         events_ = ev;
 
@@ -745,10 +794,6 @@ struct MqttClient::Impl {
 
         if (use_tls_) {
             TlsClientConfig tc;
-            // 注意：这里不再把 hostname 交给 Begin。Begin 是全进程幂等的，
-            // 若别的组件先 Begin 过，本组件的值会被忽略；而 hostname 已经
-            // 下沉到每条连接（TlsClientStage），交给 stage 才不会被别人串掉。
-            // ca_pem 留空 + use_crt_bundle 默认 true -> IDF 内置根证书包
             if (!TlsClient::GetInstance().Begin(tc)) {
                 ESP_LOGE(TAG, "TlsClient::Begin 失败：%s", TlsClient::GetInstance().LastError());
                 return false;
@@ -767,12 +812,20 @@ struct MqttClient::Impl {
 
         // 定时器（one-shot，回调只投递任务）
         if (!keepalive_timer_) {
-            keepalive_timer_ = xTimerCreate("MqttKa", pdMS_TO_TICKS(1000), pdFALSE,
-                                            this, &Impl::KeepaliveTimerCb);
+            keepalive_timer_ = xTimerCreate(
+                                            "MqttKa", 
+                                            pdMS_TO_TICKS(1000), 
+                                            pdFALSE,
+                                            this, 
+                                            &Impl::KeepaliveTimerCb);
         }
         if (!reconnect_timer_) {
-            reconnect_timer_ = xTimerCreate("MqttRc", pdMS_TO_TICKS(1000), pdFALSE,
-                                            this, &Impl::ReconnectTimerCb);
+            reconnect_timer_ = xTimerCreate(
+                                            "MqttRc", 
+                                            pdMS_TO_TICKS(1000), 
+                                            pdFALSE,
+                                            this, 
+                                            &Impl::ReconnectTimerCb);
         }
         if (!keepalive_timer_ || !reconnect_timer_) {
             ESP_LOGE(TAG, "定时器创建失败");
@@ -784,7 +837,8 @@ struct MqttClient::Impl {
         for (auto& r : qos2_rx_) r.used = false;
         for (auto& s : subs_) s.used = false;
         backoff_s_ = 1;
-        next_pid_ = 1;
+        next_pid_  = 1;
+        connect_done_fired_ = false;   // 每次 Begin 重置一次性完成回调闸门
 
         SetState(MqttClient::State::kConnecting);
         return DoConnect();
@@ -797,7 +851,8 @@ struct MqttClient::Impl {
     /// @brief 停止（应用线程）：清任务 -> 摘回调/删定时器 -> 关连接 -> End
     /// @note transport 的 delete 统一在 OnClosed（后台线程）里做，避免与 Stop 竞争。
     ///       End() 保证返回时所有 ClosedCallback 已跑完。
-    void StopImpl() {
+    void StopImpl() 
+    {
         stopping_.store(true, std::memory_order_release);
 
         // 清掉所有本组件投递的后台任务（CmdFree 会释放 Command）
@@ -835,7 +890,8 @@ struct MqttClient::Impl {
 // MqttClient 公共接口（薄转发到 Impl）
 // ============================================================
 
-MqttClient::MqttClient() : impl_(new (std::nothrow) Impl()) {
+MqttClient::MqttClient() : impl_(new (std::nothrow) Impl()) 
+{
     if (!impl_) ESP_LOGE(TAG, "MqttClient Impl 分配失败");
 }
 
@@ -846,7 +902,9 @@ MqttClient::~MqttClient() {
     impl_ = nullptr;
 }
 
-bool MqttClient::Begin(const Config& cfg, const Events& ev) {
+/// @brief 启动客户端
+bool MqttClient::Begin(const Config& cfg, const Events& ev) 
+{
     if (!impl_) return false;
     // 若已在运行，先干净停止（Stop 内部会复位 stopping_）
     if (impl_->state_.load(std::memory_order_acquire) != State::kIdle ||
@@ -857,7 +915,9 @@ bool MqttClient::Begin(const Config& cfg, const Events& ev) {
     return impl_->Start(cfg, ev);
 }
 
-void MqttClient::Stop() {
+/// @brief 停止客户端
+void MqttClient::Stop() 
+{
     if (!impl_) return;
     // Stop 幂等：状态 idle 且无 transport 时直接返回
     if (impl_->state_.load(std::memory_order_acquire) == State::kIdle &&
@@ -867,9 +927,19 @@ void MqttClient::Stop() {
     impl_->StopImpl();
 }
 
-bool MqttClient::Publish(const char* topic, const void* payload, size_t len, uint8_t qos) {
+bool MqttClient::Publish(const char* topic, const void* payload, size_t len, uint8_t qos) 
+{
     if (!impl_ || qos > 2) return false;
     return impl_->Post(CmdKind::kPublish, topic, payload, len, qos, false);
+}
+
+bool MqttClient::PublishRef(const char* topic, const void* payload, size_t len,
+                            PublishDone on_done, uint8_t qos) {
+    if (!impl_ || qos > 2 || !on_done) return false;
+    // 借用模式由非空 on_done 标识；Post 不会拷贝 payload，也不检查 8KB 上限。
+    // 返回 true 表示已接管引用——调用方必须等 on_done 才释放 buffer；
+    // 返回 false 表示未接管，on_done 不会被调用，buffer 归调用方自行处理。
+    return impl_->Post(CmdKind::kPublish, topic, payload, len, qos, false, std::move(on_done));
 }
 
 bool MqttClient::Subscribe(const char* topic_filter, uint8_t qos) {

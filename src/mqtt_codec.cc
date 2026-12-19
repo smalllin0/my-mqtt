@@ -5,7 +5,7 @@
 
 namespace my {
 
-    /// @brief MQTT 剩余长度变长整数：低 7 位存数据，bit7 为续位，小端序（低组在前）
+    /// @brief MQTT 剩余长度变长整数编码
     /// @note 最多 4 字节，可表示 0 ~ 268435455（256MB-1）
     size_t MqttCodec::EncodeLength(uint32_t value, uint8_t* out) {
         size_t n = 0;
@@ -18,7 +18,7 @@ namespace my {
         return n;
     }
 
-    /// @brief 解码长度，MQTT协议中使用的可变字节整数
+    /// @brief 剩余长度解码
     /// @param data 数据源
     /// @param len 数据长度
     /// @param value 输出长度
@@ -40,7 +40,9 @@ namespace my {
         return Result::kError;   // 第 4 字节仍有续位 = 非法变长长度
     }
 
-    void MqttCodec::AppendString(std::vector<uint8_t>& out, const char* s) {
+    /// @brief 按MQTT协议编码字段类型
+    void MqttCodec::AppendString(std::vector<uint8_t>& out, const char* s) 
+    {
         const size_t n = std::strlen(s);
         out.push_back(static_cast<uint8_t>(n >> 8));
         out.push_back(static_cast<uint8_t>(n));
@@ -100,7 +102,7 @@ namespace my {
         // 下一包读到首字节时才清，保证 kOk 后调用方能读走结果（含 BodySize()）。
     }
 
-    /// @brief 就地消费 data 推进状态机（不缓存整块输入，只保留必要进度）
+    /// @brief 解析数据，就地消费 data 推进状态机（不缓存整块输入，只保留必要进度）
     /// @note 一次调用可跨多阶段，直到解出整包（kOk）或数据不够（kNeedMore/kHeaderReady）。
     ///       off 返回实际消费到的位置：kOk 时停在包尾，其余情况停在 data 末尾。
     MqttCodec::Result MqttCodec::Parse(const uint8_t* data, size_t len, size_t& off)
@@ -209,7 +211,7 @@ namespace my {
     {
         if (data == nullptr || len == 0) return Result::kNeedMore;
 
-        // 上一片遗留的半包状态（长度标量/var_buf_/payload_）天然保存在成员里，
+        // 上一片遗留的半包状态处理
         // 直接把本片 data 续着解析即可，无需重喂任何旧字节。
         size_t off = 0;
         const Result r = Parse(data, len, off);

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace my {
 
@@ -34,8 +35,9 @@ namespace my {
 ///   - 遗嘱消息（LWT）：Config.will 在 CONNECT 时带给 broker，异常断开时由 broker 代发。
 ///
 /// 【约束】
-///   - 发布 payload 按实际长度堆分配，上限见 CONFIG_MY_MQTT_MAX_PUBLISH_LEN（默认 8KB），
-///     超限的 Publish 返回 false；遗嘱消息与 QoS1/2 重发缓冲仍受 CONFIG_MY_MQTT_MAX_PAYLOAD 限制；
+///   - Publish() 的 payload 按实际长度堆分配，上限见 CONFIG_MY_MQTT_MAX_PUBLISH_LEN（默认 8KB），
+///     超限返回 false；PublishRef() 借用上层 buffer，不受此上限约束；
+///   - 遗嘱消息与 QoS1/2 重发缓冲仍受 CONFIG_MY_MQTT_MAX_PAYLOAD 限制；
 ///   - client_id / username / password / topic 共用 CONFIG_MY_MQTT_MAX_TOPIC_LEN 定长缓冲（存 N-1 字节）；
 ///   - 建链前必须确保 WiFi 已连；TLS 的 hostname 按连接设置（Cfg.tls_hostname，
 ///     缺省用 cfg.host），下沉到 TlsClientStage，与全局 TlsClient 默认名互不干扰（见 README）。
@@ -76,17 +78,33 @@ public:
         uint16_t    handshake_timeout{15};      // TLS 握手超时秒数；0 = 不设（不建议）
     };
 
-    /// @brief 事件回调（全部在 MyBackground 线程执行；可为 nullptr）
+    /// @brief 一次连接尝试的最终结果（传给 on_connect_done）
+    /// @note one-shot：一次 Begin 只回调一次，报告"首次建链 + 首次 CONNACK"的结果。
+    ///       之后组件仍按退避自动重连，重连结果继续走 on_state / on_connack。
+    struct ConnectResult {
+        bool        connected{false};   // true = CONNACK accepted；false = 拒绝或建链失败
+        const char* reason{nullptr};    // 失败原因（仅回调期间有效，指向静态字符串）；成功为 nullptr
+        uint8_t     connack_code{0};    // CONNACK 被拒绝时的返回码；其它情况为 0
+    };
+
+    /// @brief 借用发布 payload 的回收通知（传给 PublishRef 的 on_done）
+    /// @note 组件消费完 payload 后回调一次，参数就是 PublishRef 传入的 payload 指针。
+    ///       回调触发后上层才可释放/归还该 buffer；回调可能在 bg 任务或队列清理路径触发，
+    ///       只做轻量回收，不要做阻塞操作、不要调 Stop()。
+    using PublishDone = std::function<void(const void* payload)>;
+
+    /// @brief 事件回调（全部在 MyBackground 线程执行；可留空不设置）
     /// @note 回调里不要做阻塞操作（会挡住所有连接）；不要调 Stop()。
+    ///       Events 在 Begin() 时整体拷贝一次，之后只读，捕获的 lambda 需自行保证生命周期。
     struct Events {
-        void (*on_state)(void* ctx, State state){nullptr};                      // 连接状态变化
-        void (*on_connack)(void* ctx, bool accepted, uint8_t code){nullptr};    // CONNACK 结果
-        void (*on_message)(void* ctx, const char* topic,
-                           const uint8_t* payload, size_t len){nullptr};        // 收到 PUBLISH
-        void (*on_puback)(void* ctx, uint16_t packet_id){nullptr};              // QoS1 PUBACK / QoS2 PUBCOMP（发布完成）
-        void (*on_suback)(void* ctx, uint16_t packet_id){nullptr};              // SUBACK / UNSUBACK
-        void (*on_error)(void* ctx, const char* msg){nullptr};                  // 协议/分配错误
-        void* ctx{nullptr};
+        std::function<void(State state)> on_state;                                // 连接状态变化
+        std::function<void(bool accepted, uint8_t code)> on_connack;              // CONNACK 结果
+        std::function<void(const char* topic, const uint8_t* payload,
+                           size_t len)> on_message;                               // 收到 PUBLISH
+        std::function<void(uint16_t packet_id)> on_puback;                        // QoS1 PUBACK / QoS2 PUBCOMP（发布完成）
+        std::function<void(uint16_t packet_id)> on_suback;                        // SUBACK / UNSUBACK
+        std::function<void(const char* msg)> on_error;                            // 协议/分配错误
+        std::function<void(const ConnectResult& result)> on_connect_done;         // 一次性连接完成回调
     };
 
     MqttClient();
@@ -104,10 +122,22 @@ public:
     /// @note 不在回调里调用，见类注释。
     void Stop();
 
-    /// @brief 发布消息（任意线程；异步投递）
+    /// @brief 发布消息（任意线程；异步投递，组件内部拷贝 payload）
     /// @return false = 未连接 / 参数超限 / 投递失败；true = 已入后台发送队列
     /// @param qos 支持 0 / 1 / 2（2 = 完整 PUBREC/PUBREL/PUBCOMP 握手）
+    /// @note payload 会被拷贝到组件缓冲，函数返回后调用方可立即释放；上限 8KB。
     bool Publish(const char* topic, const void* payload, size_t len, uint8_t qos = 0);
+
+    /// @brief 借用式发布（任意线程；异步投递，零拷贝、不受 8KB 上限）
+    /// @param payload 上层持有的 buffer，组件只借用不拷贝；必须活到 on_done 回调触发。
+    /// @param on_done 组件消费完后回调一次（带回 payload 指针），此刻起上层可释放/归还 buffer。
+    /// @return false = 未连接 / 投递失败 / 参数非法——此时组件未接管，buffer 由调用方自行回收，
+    ///         on_done 不会被调用；true = 已接管引用，调用方必须等待 on_done。
+    /// @note 与 on_puback 的区别：on_done 是"组件已把 payload 编码进发送缓冲"（近端、必然触发），
+    ///       on_puback 是"broker 确认收到"（远端、仅 QoS1/2、丢包时可能不触发）。回收等前者即可。
+    ///       QoS1/2 的 payload 仍会被拷入 256B 重发缓冲（超限则无重发保障），不依赖上层 buffer。
+    bool PublishRef(const char* topic, const void* payload, size_t len,
+                    PublishDone on_done, uint8_t qos = 0);
 
     /// @brief 订阅（任意线程；异步投递）
     bool Subscribe(const char* topic_filter, uint8_t qos = 0);
@@ -120,7 +150,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_{nullptr};   // pimpl：内部状态不进公共头（TLS / codec / FreeRTOS 都藏在 .cc）
+    Impl* impl_{nullptr};   // pimpl：内部状态
 };
 
 }  // namespace my

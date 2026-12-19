@@ -7,12 +7,12 @@
 #include <cstdint>
 #include <cstddef>
 
-// 编解码：
+// Mqtt 编解码：
 //   1. Feed: 流式就地解码 —— 喂进来的数据立刻消费，不缓存整包；
 //            只缓存"必要的小块"：变长长度标量、可变头 var_buf_、预分配的 payload。
 //            一次 Feed 里若有多个包，剩余字节才放进极小的 pending_，无需调用方重喂。
 //   2. Encode: MqttCodec 对象 -> 字节流
-// "分发处理"属于客户端状态机，不放在本文件。
+//   3. "分发处理"属于客户端状态机，不在本文件。
 
 namespace my
 {
@@ -123,6 +123,8 @@ namespace my
     /// @note 一个 codec 对象同一时刻只跟踪一条报文，访问器结果保持到下一次解析出新包首字节。
     class MqttCodec {
     public:
+
+        /// @brief 报文解析结果
         enum class Result : uint8_t {
             kOk,           // 完整报文（含 payload）已解出
             kNeedMore,     // 数据不足，需 Feed
@@ -190,10 +192,9 @@ namespace my
             kPayload,     // 消息体：增量追加
         };
 
-        // --- 粘包剩余（唯一的"多字节"暂存，只在一次 Feed 含多包时非空）---
-        std::vector<uint8_t> pending_;      // 本包解完后 Feed 里还没轮到的后续报文字节
+        
+        std::vector<uint8_t>    pending_;               // 粘包剩余字节，本包解完后 Feed 里还没轮到的后续报文字节
 
-        // 解析进度
 
         Stage                   stage_{Stage::kFixed};  // 当前解析阶段
         bool                    fixed_decoded_{false};  // 固定头首字节已解出
