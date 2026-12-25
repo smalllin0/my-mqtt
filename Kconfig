@@ -2,7 +2,7 @@ menu "MyMqtt 组件配置"
 
     config MY_MQTT_MAX_TOPIC_LEN
         int "topic 最大长度（字节）"
-        default 64
+        default 128
         range 16 256
         help
             订阅 / 发布的 topic 与内部定长缓冲的上限。
