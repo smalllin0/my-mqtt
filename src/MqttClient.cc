@@ -18,9 +18,9 @@
 #include "my_tls.h"
 #include "mqtt_codec.h"
 
-// 未 reconfigure 时给默认值，保证先于 Kconfig 生成也能编译
+// 默认值，保证先于 Kconfig 生成也能编译
 #ifndef CONFIG_MY_MQTT_MAX_TOPIC_LEN
-#define CONFIG_MY_MQTT_MAX_TOPIC_LEN 64
+#define CONFIG_MY_MQTT_MAX_TOPIC_LEN 128
 #endif
 #ifndef CONFIG_MY_MQTT_MAX_PAYLOAD
 #define CONFIG_MY_MQTT_MAX_PAYLOAD 256
@@ -335,16 +335,20 @@ struct MqttClient::Impl {
     }
 
     // ---- 连接回调（后台线程）----
-    static void ReadyThunk(void* ctx, net::ITransport* t) {
+    static void ReadyThunk(void* ctx, net::ITransport* t) 
+    {
         static_cast<Impl*>(ctx)->OnReady(t);
     }
-    static void FailThunk(void* ctx, err_t err) {
+    static void FailThunk(void* ctx, err_t err) 
+    {
         static_cast<Impl*>(ctx)->OnFail(err);
     }
-    static void DataThunk(void* ctx, const uint8_t* data, size_t len) {
+    static void DataThunk(void* ctx, const uint8_t* data, size_t len) 
+    {
         static_cast<Impl*>(ctx)->OnData(data, len);
     }
-    static void ClosedThunk(void* ctx) {
+    static void ClosedThunk(void* ctx) 
+    {
         static_cast<Impl*>(ctx)->OnClosed();
     }
 
@@ -409,11 +413,13 @@ struct MqttClient::Impl {
     }
 
     // ---- 定时器回调（Timer 守护任务：只投递任务）----
-    static void KeepaliveTimerCb(TimerHandle_t t) {
+    static void KeepaliveTimerCb(TimerHandle_t t) 
+    {
         auto* self = static_cast<Impl*>(pvTimerGetTimerID(t));
         if (self) MyBackground::GetInstance().Schedule("MqttKeep", &Impl::KeepaliveTask, nullptr, self);
     }
-    static void ReconnectTimerCb(TimerHandle_t t) {
+    static void ReconnectTimerCb(TimerHandle_t t) 
+    {
         auto* self = static_cast<Impl*>(pvTimerGetTimerID(t));
         if (self) MyBackground::GetInstance().Schedule("MqttRecon", &Impl::ReconnectTask, nullptr, self);
     }
@@ -655,8 +661,8 @@ struct MqttClient::Impl {
         return ok;
     }
 
-    bool SendPublish(const char* topic, const void* body, size_t len,
-                     uint8_t qos, uint16_t pid, bool retain, bool dup) {
+    bool SendPublish(const char* topic, const void* body, size_t len, uint8_t qos, uint16_t pid, bool retain, bool dup) 
+    {
         tx_codec_.MakePublish(qos, topic, body, len, pid, retain);
         // DUP 位在固定头 bit3：重发时在编码后把首字节置位
         if (!tx_codec_.Encode(tx_)) { tx_.clear(); return false; }

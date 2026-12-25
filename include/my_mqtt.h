@@ -83,8 +83,8 @@ public:
     ///       之后组件仍按退避自动重连，重连结果继续走 on_state / on_connack。
     struct ConnectResult {
         bool        connected{false};   // true = CONNACK accepted；false = 拒绝或建链失败
-        const char* reason{nullptr};    // 失败原因（仅回调期间有效，指向静态字符串）；成功为 nullptr
         uint8_t     connack_code{0};    // CONNACK 被拒绝时的返回码；其它情况为 0
+        const char* reason{nullptr};    // 失败原因（仅回调期间有效，指向静态字符串）；成功为 nullptr
     };
 
     /// @brief 借用发布 payload 的回收通知（传给 PublishRef 的 on_done）
@@ -97,14 +97,14 @@ public:
     /// @note 回调里不要做阻塞操作（会挡住所有连接）；不要调 Stop()。
     ///       Events 在 Begin() 时整体拷贝一次，之后只读，捕获的 lambda 需自行保证生命周期。
     struct Events {
-        std::function<void(State state)> on_state;                                // 连接状态变化
-        std::function<void(bool accepted, uint8_t code)> on_connack;              // CONNACK 结果
+        std::function<void(State state)>                    on_state;           // 连接状态变化
+        std::function<void(bool accepted, uint8_t code)>    on_connack;         // CONNACK 结果
         std::function<void(const char* topic, const uint8_t* payload,
-                           size_t len)> on_message;                               // 收到 PUBLISH
-        std::function<void(uint16_t packet_id)> on_puback;                        // QoS1 PUBACK / QoS2 PUBCOMP（发布完成）
-        std::function<void(uint16_t packet_id)> on_suback;                        // SUBACK / UNSUBACK
-        std::function<void(const char* msg)> on_error;                            // 协议/分配错误
-        std::function<void(const ConnectResult& result)> on_connect_done;         // 一次性连接完成回调
+                           size_t len)>                     on_message;         // 收到 PUBLISH
+        std::function<void(uint16_t packet_id)>             on_puback;          // QoS1 PUBACK / QoS2 PUBCOMP（发布完成）
+        std::function<void(uint16_t packet_id)>             on_suback;          // SUBACK / UNSUBACK
+        std::function<void(const char* msg)>                on_error;           // 协议/分配错误
+        std::function<void(const ConnectResult& result)>    on_connect_done;    // 一次性连接完成回调
     };
 
     MqttClient();
@@ -113,9 +113,9 @@ public:
     MqttClient(const MqttClient&)            = delete;
     MqttClient& operator=(const MqttClient&) = delete;
 
-    /// @brief 配置并建链（异步；成功后走 on_state(kConnecting)）
+    /// @brief 配置并建链
     /// @return false = 参数非法 / 内存不足；true 只表示已发起，结果看事件回调
-    /// @note 重复调用会先 Stop() 再重新开始。
+    /// @note （异步；成功后走 on_state(kConnecting)）,重复调用会先 Stop() 再重新开始。
     bool Begin(const Config& cfg, const Events& ev);
 
     /// @brief 停止并回收（同步；幂等）
